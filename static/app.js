@@ -97,6 +97,9 @@ const state = {
   tasks: [],
   view: "open",
   memberFilter: "all",
+  categories: [],      // the team's job list: [{id, name}]
+  canEditCategories: false,
+  jobFilter: "all",
   query: "",
   authMode: "login",
   signupCodeRequired: false,
@@ -140,6 +143,10 @@ function taskFields() {
   return `
   <label>Title<input name="title" required maxlength="140" placeholder="What needs to be done?"></label>
   <label>Assign to<select name="assignee_id" class="assignee-select" required></select></label>
+  <div class="job-field">
+    <label>Job<select name="category_id" class="category-select"></select></label>
+    <button type="button" class="linkish small edit-jobs" data-action="edit-categories" hidden>Edit list</button>
+  </div>
   <div class="row2">
     <label>Deadline<input name="due_at" type="datetime-local" required></label>
     <label>Priority<select name="priority">
@@ -197,6 +204,7 @@ function renderShell() {
           <h2>${leader ? "Team tasks" : "My tasks"}</h2>
           <div class="filters">
             <div class="seg" id="view-tabs" role="tablist"></div>
+            <select id="job-filter" aria-label="Filter by job"></select>
             ${leader ? `<select id="member-filter" aria-label="Filter by team member"></select>` : ""}
           </div>
         </div>
@@ -254,6 +262,19 @@ function renderShell() {
           </div>
         </form>
       </dialog>` : ""}
+      <dialog id="jobs-dialog">
+        <div class="stack">
+          <h2>Job list</h2>
+          <p class="muted small">Everyone on your team picks from this list when they assign a task. Renaming a job
+            renames it on every task; deleting it leaves its tasks without a job.</p>
+          <ul class="job-edit"></ul>
+          <form data-form="category-add" class="job-add">
+            <input name="name" required maxlength="40" placeholder="Add a job, e.g. Events" aria-label="New job name">
+            <button type="submit" class="btn">Add</button>
+          </form>
+          <div class="dialog-actions"><button type="button" class="btn" data-action="close-dialog">Done</button></div>
+        </div>
+      </dialog>
       <dialog id="edit-dialog">
         <form data-form="task-edit" class="stack">
           <h2>Edit task</h2>
@@ -279,6 +300,10 @@ function renderShell() {
     if (e.key === "Escape") { search.value = ""; state.query = ""; renderTasks(); }
   });
 
+  $("#job-filter").addEventListener("change", (e) => {
+    state.jobFilter = e.target.value;
+    renderTasks();
+  });
   if (leader) {
     $('[data-form="task-create"] [name="due_at"]').value = defaultDeadline();
     $("#member-filter").addEventListener("change", (e) => {
@@ -373,7 +398,7 @@ const norm = (s) => String(s ?? "").toLocaleLowerCase();
 const searchTerms = () => norm(state.query).split(/\s+/).filter(Boolean);
 
 function matchesSearch(t, terms) {
-  const haystack = norm(`${t.title} ${t.description} ${t.assignee_name} ${t.priority}`);
+  const haystack = norm(`${t.title} ${t.description} ${t.assignee_name} ${t.priority} ${t.category_name || ""}`);
   return terms.every((term) => haystack.includes(term));
 }
 
@@ -390,6 +415,7 @@ function visibleTasks() {
   const terms = searchTerms();
   return state.tasks
     .filter((t) => state.memberFilter === "all" || String(t.assignee_id) === state.memberFilter)
+    .filter((t) => state.jobFilter === "all" || String(t.category_id || "none") === state.jobFilter)
     .filter((t) => !terms.length || matchesSearch(t, terms))
     .filter((t) => {
       if (terms.length) return true; // a search looks through every status
@@ -455,6 +481,7 @@ function taskItem(t) {
     </button>
     <div class="task-body">
       <div class="task-title">${hl(t.title)}
+        ${t.category_name ? `<span class="job-chip">${hl(t.category_name)}</span>` : ""}
         ${t.priority !== "normal" ? `<span class="prio ${t.priority}">${t.priority}</span>` : ""}
       </div>
       ${t.description ? `<p class="task-desc">${hl(t.description)}</p>` : ""}
@@ -540,6 +567,38 @@ function fillAssignees() {
   filter.value = state.memberFilter;
 }
 
+function fillCategories() {
+  const opts = state.categories.map((c) => `<option value="${c.id}">${esc(c.name)}</option>`).join("");
+  for (const sel of $$(".category-select")) {
+    const prev = sel.value;
+    const creating = !!sel.closest('[data-form="task-create"]');
+    sel.innerHTML = `<option value="">${creating ? "Choose a job…" : "No job"}</option>${opts}`;
+    sel.required = creating && state.categories.length > 0;
+    if (prev && $$("option", sel).some((o) => o.value === prev)) sel.value = prev;
+  }
+  for (const b of $$(".edit-jobs")) b.hidden = !state.canEditCategories;
+  const filter = $("#job-filter");
+  if (filter) {
+    const used = state.tasks.some((t) => !t.category_id);
+    filter.innerHTML = `<option value="all">All jobs</option>${opts}` + (used ? `<option value="none">No job</option>` : "");
+    if (![...filter.options].some((o) => o.value === state.jobFilter)) state.jobFilter = "all";
+    filter.value = state.jobFilter;
+    filter.hidden = !state.categories.length && !used;
+  }
+  if ($("#jobs-dialog")?.open) renderJobsDialog();
+}
+
+function renderJobsDialog() {
+  const counts = {};
+  for (const t of state.tasks) if (t.category_id) counts[t.category_id] = (counts[t.category_id] || 0) + 1;
+  $("#jobs-dialog .job-edit").innerHTML = state.categories.map((c) => `
+    <li data-cat-id="${c.id}">
+      <input value="${esc(c.name)}" maxlength="40" aria-label="Job name" data-cat-name>
+      <span class="muted small">${counts[c.id] ? `${counts[c.id]} task${counts[c.id] === 1 ? "" : "s"}` : ""}</span>
+      <button type="button" class="btn ghost small danger" data-action="delete-category">Delete</button>
+    </li>`).join("") || `<li class="muted small">No jobs yet. Add the first one below.</li>`;
+}
+
 function renderData() {
   const c = counts();
   renderNotifyPrompt();
@@ -550,6 +609,7 @@ function renderData() {
     renderTeam();
     fillAssignees();
   }
+  fillCategories();
   renderTasks();
 }
 
@@ -749,11 +809,13 @@ async function refresh() {
     state.me = user;
     if (isLeader() !== wasLeader || user.stock_access !== hadStock) renderShell(); // access changed since the page was drawn
     if (state.page === "stock") return await refreshStock(); // stock.js
-    const [{ tasks }, members] = await Promise.all([
+    const [{ tasks }, members, cats] = await Promise.all([
       api("GET", "/api/tasks"),
       isLeader() ? api("GET", "/api/members") : Promise.resolve(null),
+      api("GET", "/api/categories").catch(() => null),
     ]);
     state.tasks = tasks;
+    if (cats) { state.categories = cats.categories; state.canEditCategories = cats.can_edit; }
     if (members) state.members = members.members;
     renderData();
     checkReminders();
@@ -771,6 +833,7 @@ function enterApp(user) {
   state.me = user;
   state.view = "open";
   state.memberFilter = "all";
+  state.jobFilter = "all";
   renderShell();
   syncPush();  // in the background: notification status for this device
   return refresh();
@@ -804,6 +867,7 @@ function openEdit(task) {
   if (mine) assignee.value = String(task.assignee_id);
   form.elements.due_at.value = toLocalInput(task.due_at);
   form.elements.priority.value = task.priority;
+  form.elements.category_id.value = task.category_id ? String(task.category_id) : "";
   form.elements.description.value = task.description;
   form.elements.done.checked = task.status === "done";
   form.elements.done.disabled = auto;
@@ -853,6 +917,25 @@ function openCascade(task) {
 
 app.addEventListener("change", (e) => {
   if (e.target.matches('#cascade-dialog input[name="member"]')) updateCascadeButton();
+});
+
+// Renaming a job saves when the field loses focus or Enter is pressed.
+app.addEventListener("change", async (e) => {
+  const input = e.target.closest("[data-cat-name]");
+  if (!input) return;
+  const id = Number(input.closest("[data-cat-id]").dataset.catId);
+  const cat = state.categories.find((c) => c.id === id);
+  const name = input.value.trim();
+  if (!cat || name === cat.name) return;
+  try {
+    if (!name) throw new Error("A job needs a name.");
+    await api("PATCH", `/api/categories/${id}`, { name });
+    toast(`Renamed to ${name}`);
+    await refresh();
+  } catch (err) {
+    toast(err.message, true);
+    input.value = cat.name;
+  }
 });
 
 app.addEventListener("click", async (e) => {
@@ -946,6 +1029,22 @@ app.addEventListener("click", async (e) => {
       case "close-dialog":
         el.closest("dialog")?.close();
         break;
+      case "edit-categories":
+        renderJobsDialog();
+        $("#jobs-dialog").showModal();
+        break;
+      case "delete-category": {
+        const id = Number(el.closest("[data-cat-id]").dataset.catId);
+        const cat = state.categories.find((c) => c.id === id);
+        const used = state.tasks.filter((t) => t.category_id === id).length;
+        if (!cat || !confirm(`Delete the job "${cat.name}"?` +
+            (used ? `\n\n${used} task${used === 1 ? "" : "s"} you can see will be left without a job.` : ""))) break;
+        await api("DELETE", `/api/categories/${id}`);
+        toast(`${cat.name} removed from the job list`);
+        await refresh();
+        renderJobsDialog();
+        break;
+      }
       case "cascade":
         if (task) openCascade(task);
         break;
@@ -992,6 +1091,7 @@ function taskPayload(fd) {
     due_at: new Date(fd.due_at).toISOString(), // datetime-local is local time → send UTC
     priority: fd.priority,
     description: fd.description || "",
+    category_id: fd.category_id ? Number(fd.category_id) : null,
   };
   if (fd.assignee_id) payload.assignee_id = Number(fd.assignee_id); // absent when the field is locked
   return payload;
@@ -1021,6 +1121,15 @@ app.addEventListener("submit", async (e) => {
         toast(`Task assigned to ${task.assignee_id === state.me.id ? "you" : task.assignee_name}`);
         await refresh();
         form.elements.title.focus();
+        break;
+      }
+      case "category-add": {
+        const { name } = await api("POST", "/api/categories", { name: fd.name });
+        form.reset();
+        toast(`${name} added to the job list`);
+        await refresh();
+        renderJobsDialog();
+        form.elements.name.focus();
         break;
       }
       case "task-edit": {

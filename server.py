@@ -71,6 +71,14 @@ CREATE TABLE IF NOT EXISTS app_meta (
   key TEXT PRIMARY KEY,  -- one-time data changes that have already run
   value TEXT
 );
+-- Job categories for tasks. One list per manager (top-level account), shared with everyone under them.
+CREATE TABLE IF NOT EXISTS task_categories (
+  id INTEGER PRIMARY KEY,
+  owner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  sort INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS sessions (
   token_hash TEXT PRIMARY KEY,
   user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -271,6 +279,7 @@ MIGRATIONS = [
     ("tasks", "updated_by", "ALTER TABLE tasks ADD COLUMN updated_by INTEGER REFERENCES users(id) ON DELETE SET NULL"),
     ("tasks", "updated_at", "ALTER TABLE tasks ADD COLUMN updated_at TEXT"),
     ("stock_items", "code", "ALTER TABLE stock_items ADD COLUMN code TEXT NOT NULL DEFAULT ''"),
+    ("tasks", "category_id", "ALTER TABLE tasks ADD COLUMN category_id INTEGER REFERENCES task_categories(id) ON DELETE SET NULL"),
 ]
 
 
@@ -465,10 +474,12 @@ def api_members_delete(h, conn, member_id):
 
 
 TASK_SELECT = """
-    SELECT t.*, a.name AS assignee_name, l.name AS leader_name, e.name AS updated_by_name FROM tasks t
+    SELECT t.*, a.name AS assignee_name, l.name AS leader_name, e.name AS updated_by_name,
+           c.name AS category_name FROM tasks t
     JOIN users a ON a.id = t.assignee_id
     JOIN users l ON l.id = t.leader_id
     LEFT JOIN users e ON e.id = t.updated_by
+    LEFT JOIN task_categories c ON c.id = t.category_id
 """
 
 
@@ -519,6 +530,106 @@ def check_assignee(conn, leader, value):
     return assignee_id
 
 
+DEFAULT_CATEGORIES = ["Branding", "Advertising", "Social media", "Media", "Production"]
+
+
+def org_root(conn, user):
+    """The manager at the top of this person's team tree (the person themself if they're on top)."""
+    seen = set()
+    while user["leader_id"] and user["id"] not in seen:
+        seen.add(user["id"])
+        boss = conn.execute("SELECT * FROM users WHERE id = ?", (user["leader_id"],)).fetchone()
+        if not boss:
+            break
+        user = boss
+    return user
+
+
+def categories_for(conn, user):
+    root = org_root(conn, user)
+    seeded = f"categories_seeded:{root['id']}"
+    if not conn.execute("SELECT 1 FROM app_meta WHERE key = ?", (seeded,)).fetchone():
+        if not conn.execute("SELECT 1 FROM task_categories WHERE owner_id = ?", (root["id"],)).fetchone():
+            for i, name in enumerate(DEFAULT_CATEGORIES):
+                conn.execute("INSERT INTO task_categories (owner_id, name, sort, created_at) VALUES (?, ?, ?, ?)",
+                             (root["id"], name, i, now_iso()))
+        conn.execute("INSERT INTO app_meta (key, value) VALUES (?, ?)", (seeded, now_iso()))
+    rows = conn.execute("SELECT id, name FROM task_categories WHERE owner_id = ? ORDER BY sort, id",
+                        (root["id"],)).fetchall()
+    return root, [dict(r) for r in rows]
+
+
+def check_category(conn, user, value, required=False):
+    """A category id from this person's team list, or None when left empty (and allowed)."""
+    _, cats = categories_for(conn, user)
+    if value in (None, ""):
+        if required and cats:
+            raise ApiError(400, "Choose the job this task is for.")
+        return None
+    try:
+        cat_id = int(value)
+    except (TypeError, ValueError):
+        raise ApiError(400, "Choose the job from the list.")
+    if cat_id not in {c["id"] for c in cats}:
+        raise ApiError(404, "That job isn't in your list.")
+    return cat_id
+
+
+def require_category_owner(h, conn):
+    user = h.current_user(conn)
+    if user["role"] != "leader" or user["leader_id"]:
+        raise ApiError(403, "Only the manager can change the job list.")
+    return user
+
+
+def api_categories_list(h, conn):
+    user = h.current_user(conn)
+    root, cats = categories_for(conn, user)
+    return 200, {"categories": cats, "can_edit": root["id"] == user["id"]}
+
+
+def api_categories_create(h, conn):
+    user = require_category_owner(h, conn)
+    categories_for(conn, user)
+    name = text(h.read_json(), "name", max_len=40)
+    if conn.execute("SELECT 1 FROM task_categories WHERE owner_id = ? AND name = ? COLLATE NOCASE",
+                    (user["id"], name)).fetchone():
+        raise ApiError(409, f"“{name}” is already in the list.")
+    sort = conn.execute("SELECT COALESCE(MAX(sort), -1) + 1 FROM task_categories WHERE owner_id = ?",
+                        (user["id"],)).fetchone()[0]
+    cur = conn.execute("INSERT INTO task_categories (owner_id, name, sort, created_at) VALUES (?, ?, ?, ?)",
+                       (user["id"], name, sort, now_iso()))
+    return 201, {"id": cur.lastrowid, "name": name}
+
+
+def owned_category(conn, user, cat_id):
+    cat = conn.execute("SELECT * FROM task_categories WHERE id = ? AND owner_id = ?",
+                       (int(cat_id), user["id"])).fetchone()
+    if not cat:
+        raise ApiError(404, "Job not found.")
+    return cat
+
+
+def api_categories_update(h, conn, cat_id):
+    user = require_category_owner(h, conn)
+    cat = owned_category(conn, user, cat_id)
+    name = text(h.read_json(), "name", max_len=40)
+    if conn.execute("SELECT 1 FROM task_categories WHERE owner_id = ? AND name = ? COLLATE NOCASE AND id != ?",
+                    (user["id"], name, cat["id"])).fetchone():
+        raise ApiError(409, f"“{name}” is already in the list.")
+    conn.execute("UPDATE task_categories SET name = ? WHERE id = ?", (name, cat["id"]))
+    return 200, {"ok": True}
+
+
+def api_categories_delete(h, conn, cat_id):
+    user = require_category_owner(h, conn)
+    cat = owned_category(conn, user, cat_id)
+    used = conn.execute("SELECT COUNT(*) FROM tasks WHERE category_id = ?", (cat["id"],)).fetchone()[0]
+    conn.execute("UPDATE tasks SET category_id = NULL WHERE category_id = ?", (cat["id"],))
+    conn.execute("DELETE FROM task_categories WHERE id = ?", (cat["id"],))
+    return 200, {"ok": True, "tasks_cleared": used}
+
+
 def check_priority(value):
     if value not in ("low", "normal", "high"):
         raise ApiError(400, "Priority must be low, normal or high.")
@@ -541,10 +652,11 @@ def api_tasks_create(h, conn):
     assignee_id = check_assignee(conn, leader, data.get("assignee_id"))
     due_at = parse_deadline(data.get("due_at"))
     priority = check_priority(data.get("priority", "normal"))
+    category_id = check_category(conn, leader, data.get("category_id"), required=True)
     cur = conn.execute(
-        "INSERT INTO tasks (leader_id, assignee_id, title, description, priority, due_at, created_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?)",
-        (leader["id"], assignee_id, title, description, priority, due_at, now_iso()))
+        "INSERT INTO tasks (leader_id, assignee_id, title, description, priority, due_at, created_at, category_id) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (leader["id"], assignee_id, title, description, priority, due_at, now_iso(), category_id))
     queue_new_task_push(h, leader, assignee_id, cur.lastrowid, title, due_at)
     task = conn.execute(TASK_SELECT + " WHERE t.id = ?", (cur.lastrowid,)).fetchone()
     return 201, {"task": with_children(conn, [task])[0]}
@@ -589,9 +701,11 @@ def api_tasks_update(h, conn, task_id):
         updates["due_at"] = check_child_deadline(conn, task["parent_id"], parse_deadline(data["due_at"]))
     if "priority" in data:
         updates["priority"] = check_priority(data["priority"])
+    if "category_id" in data:
+        updates["category_id"] = check_category(conn, user, data["category_id"])
 
     # Record who last changed the details, but only when something actually changed.
-    detail_cols = {"title", "description", "assignee_id", "due_at", "priority"}
+    detail_cols = {"title", "description", "assignee_id", "due_at", "priority", "category_id"}
     if any(col in detail_cols and updates[col] != task[col] for col in updates):
         updates["updated_by"] = user["id"]
         updates["updated_at"] = now_iso()
@@ -652,10 +766,10 @@ def api_tasks_cascade(h, conn, task_id):
         if member["id"] in already:
             continue
         cur = conn.execute(
-            "INSERT INTO tasks (leader_id, assignee_id, title, description, priority, due_at, created_at, parent_id) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO tasks (leader_id, assignee_id, title, description, priority, due_at, created_at, parent_id, "
+            "category_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (user["id"], member["id"], task["title"], task["description"], task["priority"], due_at,
-             now_iso(), task["id"]))
+             now_iso(), task["id"], task["category_id"]))
         queue_new_task_push(h, user, member["id"], cur.lastrowid, task["title"], due_at, cascaded=True)
         created += 1
     refresh_parent(conn, task["id"])
@@ -775,7 +889,7 @@ def queue_task_pushes(h, conn, actor, task, updates, completed_parents):
             queue_push(h, other, f"{name} finished a task", title, tag)
         elif updates.get("status") == "open":
             queue_push(h, other, f"{name} reopened a task", title, tag)
-        changed = [c for c in ("title", "description", "priority", "assignee_id", "due_at")
+        changed = [c for c in ("title", "description", "priority", "category_id", "assignee_id", "due_at")
                    if c in updates and updates[c] != task[c]]
         if "due_at" in changed:
             queue_push(h, other, f"{name} changed a deadline", f"{title}\nNew deadline: {{due}}", tag,
@@ -783,7 +897,7 @@ def queue_task_pushes(h, conn, actor, task, updates, completed_parents):
             changed.remove("due_at")
         if changed:
             labels = {"title": "title", "description": "details", "priority": "priority",
-                      "assignee_id": "who it's for"}
+                      "category_id": "job", "assignee_id": "who it's for"}
             what = ", ".join(labels[c] for c in changed)
             queue_push(h, other, f"{name} edited a task", f"{title}\nChanged: {what}", tag)
     # A cascaded task completes when its whole team is done: tell whoever assigned it.
@@ -1741,6 +1855,10 @@ ROUTES = [
     ("POST", r"/api/members", api_members_create),
     ("PATCH", r"/api/members/(\d+)", api_members_update),
     ("DELETE", r"/api/members/(\d+)", api_members_delete),
+    ("GET", r"/api/categories", api_categories_list),
+    ("POST", r"/api/categories", api_categories_create),
+    ("PATCH", r"/api/categories/(\d+)", api_categories_update),
+    ("DELETE", r"/api/categories/(\d+)", api_categories_delete),
     ("GET", r"/api/tasks", api_tasks_list),
     ("POST", r"/api/tasks", api_tasks_create),
     ("PATCH", r"/api/tasks/(\d+)", api_tasks_update),

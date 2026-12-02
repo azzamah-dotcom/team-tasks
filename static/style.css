@@ -536,3 +536,13 @@ button, a, summary, label, input, select, textarea { touch-action: manipulation;
 .loc-move-title { margin: 0; }
 .loc-move-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .loc-move select { width: auto; min-width: 140px; }
+
+/* job categories */
+.job-field { position: relative; }
+.job-field .edit-jobs { position: absolute; top: 0; right: 0; }
+.job-chip { display: inline-block; font-size: 12px; font-weight: 700; padding: 1px 8px; border-radius: 99px;
+  background: color-mix(in srgb, var(--zain-teal, #2FA5A7) 18%, transparent); color: var(--text); vertical-align: middle; }
+#jobs-dialog { width: min(460px, calc(100vw - 32px)); }
+.job-edit { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+.job-edit li { display: grid; grid-template-columns: 1fr auto auto; gap: 8px; align-items: center; }
+.job-add { display: grid; grid-template-columns: 1fr auto; gap: 8px; }
