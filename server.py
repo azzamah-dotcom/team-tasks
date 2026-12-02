@@ -79,6 +79,24 @@ CREATE TABLE IF NOT EXISTS task_categories (
   sort INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL
 );
+-- A job's ready-made checklist (e.g. Events: Design, Booth, ...), copied onto each new task with that job.
+CREATE TABLE IF NOT EXISTS category_steps (
+  id INTEGER PRIMARY KEY,
+  category_id INTEGER NOT NULL REFERENCES task_categories(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  sort INTEGER NOT NULL DEFAULT 0
+);
+-- A task's own checklist.
+CREATE TABLE IF NOT EXISTS task_steps (
+  id INTEGER PRIMARY KEY,
+  task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  done INTEGER NOT NULL DEFAULT 0,
+  done_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  done_at TEXT,
+  sort INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_task_steps_task ON task_steps(task_id);
 CREATE TABLE IF NOT EXISTS sessions (
   token_hash TEXT PRIMARY KEY,
   user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -516,6 +534,16 @@ def with_children(conn, tasks):
             f"ORDER BY a.name COLLATE NOCASE", list(by_id)).fetchall()
         for r in rows:
             by_id[r["parent_id"]]["children"].append(dict(r))
+        for t in by_id.values():
+            t["steps"] = []
+        rows = conn.execute(
+            f"SELECT s.id, s.task_id, s.name, s.done, u.name AS done_by_name FROM task_steps s "
+            f"LEFT JOIN users u ON u.id = s.done_by WHERE s.task_id IN ({marks}) ORDER BY s.sort, s.id",
+            list(by_id)).fetchall()
+        for r in rows:
+            step = dict(r)
+            step["done"] = bool(step["done"])
+            by_id[step.pop("task_id")]["steps"].append(step)
     return list(by_id.values())
 
 
@@ -530,7 +558,10 @@ def check_assignee(conn, leader, value):
     return assignee_id
 
 
-DEFAULT_CATEGORIES = ["Branding", "Advertising", "Social media", "Media", "Production"]
+DEFAULT_CATEGORIES = ["Branding", "Advertising", "Social media", "Media", "Production", "Events"]
+EVENT_STEPS = ["Design", "Booth", "Branding elements", "Ice box", "Ushers", "Shirts", "Activation",
+               "Testing", "Installation", "Production files"]
+MAX_STEPS = 60
 
 
 def org_root(conn, user):
@@ -554,9 +585,74 @@ def categories_for(conn, user):
                 conn.execute("INSERT INTO task_categories (owner_id, name, sort, created_at) VALUES (?, ?, ?, ?)",
                              (root["id"], name, i, now_iso()))
         conn.execute("INSERT INTO app_meta (key, value) VALUES (?, ?)", (seeded, now_iso()))
+    seed_events(conn, root)
     rows = conn.execute("SELECT id, name FROM task_categories WHERE owner_id = ? ORDER BY sort, id",
                         (root["id"],)).fetchall()
-    return root, [dict(r) for r in rows]
+    cats = [{**dict(r), "steps": []} for r in rows]
+    if cats:
+        by_id = {c["id"]: c for c in cats}
+        marks = ",".join("?" * len(by_id))
+        for r in conn.execute(f"SELECT category_id, name FROM category_steps WHERE category_id IN ({marks}) "
+                              f"ORDER BY sort, id", list(by_id)):
+            by_id[r["category_id"]]["steps"].append(r["name"])
+    return root, cats
+
+
+def seed_events(conn, root):
+    """Once per team: make sure there's an Events job with its starting checklist."""
+    key = f"events_seeded:{root['id']}"
+    if conn.execute("SELECT 1 FROM app_meta WHERE key = ?", (key,)).fetchone():
+        return
+    cat = conn.execute("SELECT id FROM task_categories WHERE owner_id = ? AND name = 'Events' COLLATE NOCASE",
+                       (root["id"],)).fetchone()
+    if cat:
+        cat_id = cat["id"]
+    else:
+        sort = conn.execute("SELECT COALESCE(MAX(sort), -1) + 1 FROM task_categories WHERE owner_id = ?",
+                            (root["id"],)).fetchone()[0]
+        cat_id = conn.execute("INSERT INTO task_categories (owner_id, name, sort, created_at) VALUES (?, ?, ?, ?)",
+                              (root["id"], "Events", sort, now_iso())).lastrowid
+    if not conn.execute("SELECT 1 FROM category_steps WHERE category_id = ?", (cat_id,)).fetchone():
+        set_category_steps(conn, cat_id, EVENT_STEPS)
+    conn.execute("INSERT INTO app_meta (key, value) VALUES (?, ?)", (key, now_iso()))
+
+
+def clean_steps(value):
+    if not isinstance(value, list):
+        raise ApiError(400, "The checklist must be a list.")
+    steps = []
+    for item in value:
+        if not isinstance(item, str):
+            raise ApiError(400, "Each checklist item must be text.")
+        item = item.strip()
+        if not item:
+            continue
+        if len(item) > 80:
+            raise ApiError(400, f"“{item[:30]}…” is too long for a checklist item (80 characters at most).")
+        steps.append(item)
+    if len(steps) > MAX_STEPS:
+        raise ApiError(400, f"A checklist can have up to {MAX_STEPS} items.")
+    return steps
+
+
+def set_category_steps(conn, cat_id, names):
+    conn.execute("DELETE FROM category_steps WHERE category_id = ?", (cat_id,))
+    conn.executemany("INSERT INTO category_steps (category_id, name, sort) VALUES (?, ?, ?)",
+                     [(cat_id, n, i) for i, n in enumerate(names)])
+
+
+def template_steps(conn, cat_id):
+    if not cat_id:
+        return []
+    return [r["name"] for r in conn.execute(
+        "SELECT name FROM category_steps WHERE category_id = ? ORDER BY sort, id", (cat_id,))]
+
+
+def add_task_steps(conn, task_id, names):
+    start = conn.execute("SELECT COALESCE(MAX(sort), -1) + 1 FROM task_steps WHERE task_id = ?",
+                         (task_id,)).fetchone()[0]
+    conn.executemany("INSERT INTO task_steps (task_id, name, sort) VALUES (?, ?, ?)",
+                     [(task_id, n, start + i) for i, n in enumerate(names)])
 
 
 def check_category(conn, user, value, required=False):
@@ -621,6 +717,15 @@ def api_categories_update(h, conn, cat_id):
     return 200, {"ok": True}
 
 
+def api_categories_steps(h, conn, cat_id):
+    """Replace a job's ready-made checklist. Tasks already created keep their own checklist."""
+    user = require_category_owner(h, conn)
+    cat = owned_category(conn, user, cat_id)
+    steps = clean_steps(h.read_json().get("steps"))
+    set_category_steps(conn, cat["id"], steps)
+    return 200, {"ok": True, "steps": steps}
+
+
 def api_categories_delete(h, conn, cat_id):
     user = require_category_owner(h, conn)
     cat = owned_category(conn, user, cat_id)
@@ -657,6 +762,9 @@ def api_tasks_create(h, conn):
         "INSERT INTO tasks (leader_id, assignee_id, title, description, priority, due_at, created_at, category_id) "
         "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         (leader["id"], assignee_id, title, description, priority, due_at, now_iso(), category_id))
+    # The form sends the checklist (the job's list, as edited); without one, use the job's list.
+    steps = clean_steps(data["steps"]) if "steps" in data else template_steps(conn, category_id)
+    add_task_steps(conn, cur.lastrowid, steps)
     queue_new_task_push(h, leader, assignee_id, cur.lastrowid, title, due_at)
     task = conn.execute(TASK_SELECT + " WHERE t.id = ?", (cur.lastrowid,)).fetchone()
     return 201, {"task": with_children(conn, [task])[0]}
@@ -713,6 +821,10 @@ def api_tasks_update(h, conn, task_id):
     if updates:
         assignments = ", ".join(f"{col} = ?" for col in updates)
         conn.execute(f"UPDATE tasks SET {assignments} WHERE id = ?", (*updates.values(), task["id"]))
+    # Moving a task to a job with a checklist gives it that checklist, if it doesn't have one yet.
+    if updates.get("category_id") and updates["category_id"] != task["category_id"] and \
+            not conn.execute("SELECT 1 FROM task_steps WHERE task_id = ?", (task["id"],)).fetchone():
+        add_task_steps(conn, task["id"], template_steps(conn, updates["category_id"]))
     completed_parents = []
     if "status" in updates:
         refresh_parent(conn, task["parent_id"], completed_parents)
@@ -741,6 +853,61 @@ def api_tasks_delete(h, conn, task_id):
     return 200, {"ok": True}
 
 
+def step_task(h, conn, task_id):
+    """The task, if this person assigned it or is doing it (both can work its checklist)."""
+    user = h.current_user(conn)
+    task = conn.execute("SELECT * FROM tasks WHERE id = ? AND (leader_id = ? OR assignee_id = ?)",
+                        (int(task_id), user["id"], user["id"])).fetchone()
+    if not task:
+        raise ApiError(404, "Task not found.")
+    return user, task
+
+
+def task_with_steps(conn, task_id):
+    row = conn.execute(TASK_SELECT + " WHERE t.id = ?", (task_id,)).fetchone()
+    return 200, {"task": with_children(conn, [row])[0]}
+
+
+def api_steps_create(h, conn, task_id):
+    user, task = step_task(h, conn, task_id)
+    data = h.read_json()
+    names = clean_steps(data["names"]) if "names" in data else [text(data, "name", max_len=80)]
+    count = conn.execute("SELECT COUNT(*) FROM task_steps WHERE task_id = ?", (task["id"],)).fetchone()[0]
+    if count + len(names) > MAX_STEPS:
+        raise ApiError(400, f"A checklist can have up to {MAX_STEPS} items.")
+    add_task_steps(conn, task["id"], names)
+    return task_with_steps(conn, task["id"])
+
+
+def own_step(conn, task, step_id):
+    step = conn.execute("SELECT * FROM task_steps WHERE id = ? AND task_id = ?",
+                        (int(step_id), task["id"])).fetchone()
+    if not step:
+        raise ApiError(404, "Checklist item not found.")
+    return step
+
+
+def api_steps_update(h, conn, task_id, step_id):
+    user, task = step_task(h, conn, task_id)
+    step = own_step(conn, task, step_id)
+    data = h.read_json()
+    if "name" in data:
+        conn.execute("UPDATE task_steps SET name = ? WHERE id = ?", (text(data, "name", max_len=80), step["id"]))
+    if "done" in data:
+        done = bool(data["done"])
+        if done != bool(step["done"]):
+            conn.execute("UPDATE task_steps SET done = ?, done_by = ?, done_at = ? WHERE id = ?",
+                         (int(done), user["id"] if done else None, now_iso() if done else None, step["id"]))
+    return task_with_steps(conn, task["id"])
+
+
+def api_steps_delete(h, conn, task_id, step_id):
+    user, task = step_task(h, conn, task_id)
+    step = own_step(conn, task, step_id)
+    conn.execute("DELETE FROM task_steps WHERE id = ?", (step["id"],))
+    return task_with_steps(conn, task["id"])
+
+
 def api_tasks_cascade(h, conn, task_id):
     """A sub-leader passes a task they received down to chosen members of their own team."""
     user = require_leader(h, conn)
@@ -757,6 +924,8 @@ def api_tasks_cascade(h, conn, task_id):
         due_at = check_child_deadline(conn, task["id"], parse_deadline(data["due_at"]))
     already = {r["assignee_id"] for r in conn.execute(
         "SELECT assignee_id FROM tasks WHERE parent_id = ?", (task["id"],))}
+    parent_steps = [r["name"] for r in conn.execute(
+        "SELECT name FROM task_steps WHERE task_id = ? ORDER BY sort, id", (task["id"],))]
     created = 0
     for raw_id in dict.fromkeys(ids):
         try:
@@ -770,6 +939,7 @@ def api_tasks_cascade(h, conn, task_id):
             "category_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (user["id"], member["id"], task["title"], task["description"], task["priority"], due_at,
              now_iso(), task["id"], task["category_id"]))
+        add_task_steps(conn, cur.lastrowid, parent_steps)  # each copy gets its own, unticked checklist
         queue_new_task_push(h, user, member["id"], cur.lastrowid, task["title"], due_at, cascaded=True)
         created += 1
     refresh_parent(conn, task["id"])
@@ -1859,6 +2029,10 @@ ROUTES = [
     ("POST", r"/api/categories", api_categories_create),
     ("PATCH", r"/api/categories/(\d+)", api_categories_update),
     ("DELETE", r"/api/categories/(\d+)", api_categories_delete),
+    ("PATCH", r"/api/categories/(\d+)/steps", api_categories_steps),
+    ("POST", r"/api/tasks/(\d+)/steps", api_steps_create),
+    ("PATCH", r"/api/tasks/(\d+)/steps/(\d+)", api_steps_update),
+    ("DELETE", r"/api/tasks/(\d+)/steps/(\d+)", api_steps_delete),
     ("GET", r"/api/tasks", api_tasks_list),
     ("POST", r"/api/tasks", api_tasks_create),
     ("PATCH", r"/api/tasks/(\d+)", api_tasks_update),

@@ -100,6 +100,10 @@ const state = {
   categories: [],      // the team's job list: [{id, name}]
   canEditCategories: false,
   jobFilter: "all",
+  openSteps: new Set(),  // tasks whose checklist is unfolded
+  draftSteps: [],        // checklist for the task being assigned (starts as the job's list)
+  templateDraft: [],     // a job's ready-made checklist being edited
+  templateCat: null,
   query: "",
   authMode: "login",
   signupCodeRequired: false,
@@ -139,7 +143,18 @@ function renderAuth() {
 }
 
 // ---------- main app shell ----------
-function taskFields() {
+function draftBox(kind, placeholder) {
+  return `
+  <div class="draft" data-draft="${kind}">
+    <ul class="draft-list"></ul>
+    <div class="step-add-row">
+      <input class="draft-input" maxlength="80" placeholder="${placeholder}" aria-label="Add a checklist item">
+      <button type="button" class="btn small" data-action="draft-add">Add</button>
+    </div>
+  </div>`;
+}
+
+function taskFields(creating = false) {
   return `
   <label>Title<input name="title" required maxlength="140" placeholder="What needs to be done?"></label>
   <label>Assign to<select name="assignee_id" class="assignee-select" required></select></label>
@@ -147,6 +162,12 @@ function taskFields() {
     <label>Job<select name="category_id" class="category-select"></select></label>
     <button type="button" class="linkish small edit-jobs" data-action="edit-categories" hidden>Edit list</button>
   </div>
+  ${creating ? `
+  <div class="steps-draft" hidden>
+    <div class="steps-draft-head"><span>Checklist</span>
+      <span class="muted small">Change it for this task if you need to</span></div>
+    ${draftBox("create", "Add an item")}
+  </div>` : ""}
   <div class="row2">
     <label>Deadline<input name="due_at" type="datetime-local" required></label>
     <label>Priority<select name="priority">
@@ -222,7 +243,7 @@ function renderShell() {
         <section class="panel">
           <h2>Assign a task</h2>
           <form data-form="task-create" class="stack">
-            ${taskFields()}
+            ${taskFields(true)}
             <button class="btn primary" type="submit">Add task</button>
           </form>
         </section>
@@ -274,6 +295,18 @@ function renderShell() {
           </form>
           <div class="dialog-actions"><button type="button" class="btn" data-action="close-dialog">Done</button></div>
         </div>
+      </dialog>
+      <dialog id="steps-dialog">
+        <form data-form="steps-save" class="stack">
+          <h2 class="steps-title">Checklist</h2>
+          <p class="muted small">Every new task with this job starts with these items. Tasks already assigned keep
+            their own checklist.</p>
+          ${draftBox("template", "Add an item, e.g. Photographer")}
+          <div class="dialog-actions">
+            <button type="button" class="btn ghost" data-action="close-dialog">Cancel</button>
+            <button type="submit" class="btn primary">Save checklist</button>
+          </div>
+        </form>
       </dialog>
       <dialog id="edit-dialog">
         <form data-form="task-edit" class="stack">
@@ -458,6 +491,34 @@ function cascadeProgress(t) {
       </div>`;
 }
 
+function stepsBlock(t) {
+  const steps = t.steps || [];
+  const open = state.openSteps.has(t.id);
+  if (!steps.length && !open) return "";
+  const done = steps.filter((x) => x.done).length;
+  const pct = steps.length ? Math.round((done * 100) / steps.length) : 0;
+  return `
+      <div class="steps ${open ? "open" : ""}">
+        <button type="button" class="steps-toggle" data-action="steps-toggle" aria-expanded="${open}">
+          <span class="caret" aria-hidden="true">▸</span> Checklist
+          <strong class="${steps.length && done === steps.length ? "all-done" : ""}">${done}/${steps.length}</strong>
+          <span class="cp-bar"><span data-pct="${pct}"></span></span>
+        </button>
+        ${open ? `
+        <ul class="step-list">${steps.map((x) => `
+          <li class="step ${x.done ? "done" : ""}" data-step-id="${x.id}">
+            <label class="check"><input type="checkbox" data-step-check ${x.done ? "checked" : ""}><span>${hl(x.name)}</span></label>
+            ${x.done && x.done_by_name ? `<span class="muted small step-by">${hl(x.done_by_name)}</span>` : ""}
+            <button type="button" class="step-x" data-action="step-delete" aria-label="Remove ${esc(x.name)}" title="Remove">✕</button>
+          </li>`).join("")}
+        </ul>
+        <form data-form="step-add" class="step-add-row">
+          <input name="name" required maxlength="80" placeholder="Add an item" aria-label="Add a checklist item">
+          <button type="submit" class="btn small">Add</button>
+        </form>` : ""}
+      </div>`;
+}
+
 function taskItem(t) {
   const s = taskState(t);
   const leader = isLeader();
@@ -493,8 +554,10 @@ function taskItem(t) {
         <span class="edited" title="Last edited ${esc(fmtDate(t.updated_at))}">✎ Edited by ${hl(t.updated_by_name)} · ${ago(t.updated_at)}</span>` : ""}
       </div>
       ${cascadeProgress(t)}
+      ${stepsBlock(t)}
     </div>
     <div class="task-actions">
+      ${!(t.steps || []).length && !state.openSteps.has(t.id) ? `<button type="button" class="btn ghost small" data-action="steps-toggle">☑ Checklist</button>` : ""}
       ${canCascade ? `<button type="button" class="btn small cascade-btn" data-action="cascade">⤵ ${auto ? "Cascade more" : "Cascade"}</button>` : ""}
       ${mine || forSelf ? `<button type="button" class="btn ghost small" data-action="edit">Edit</button>` : ""}
       ${mine ? `<button type="button" class="btn ghost small danger" data-action="delete">Delete</button>` : ""}
@@ -520,9 +583,39 @@ function renderTasks() {
     info.textContent = `${list.length} ${list.length === 1 ? "task matches" : "tasks match"} “${state.query.trim()}” across all statuses`;
   }
   const emptyText = searching ? "No tasks match your search." : empty;
+  const active = document.activeElement;
+  const typing = active?.closest?.("#task-list .step-add-row") ? {
+    id: active.closest("[data-id]").dataset.id, value: active.value, at: active.selectionStart } : null;
   $("#task-list").innerHTML = list.length ? list.map(taskItem).join("") : `<li class="empty">${emptyText}</li>`;
   // Inline style attributes are blocked by the page's security policy, so size the bars here.
   for (const bar of $$(".cp-bar span[data-pct]")) bar.style.width = `${bar.dataset.pct}%`;
+  if (typing) {
+    const input = $(`#task-list [data-id="${typing.id}"] .step-add-row input`);
+    if (input) { input.value = typing.value; input.focus(); input.setSelectionRange(typing.at, typing.at); }
+  }
+}
+
+function renderDraft(kind) {
+  const list = kind === "create" ? state.draftSteps : state.templateDraft;
+  const box = $(`[data-draft="${kind}"]`);
+  if (!box) return;
+  $(".draft-list", box).innerHTML = list.map((name, i) => `
+    <li><input value="${esc(name)}" maxlength="80" data-draft-idx="${i}" aria-label="Checklist item ${i + 1}">
+      <button type="button" class="step-x" data-action="draft-remove" data-idx="${i}" aria-label="Remove ${esc(name)}" title="Remove">✕</button></li>`).join("")
+    || `<li class="muted small">No items yet.</li>`;
+  if (kind === "create") {
+    const sel = $('[data-form="task-create"] .category-select');
+    $(".steps-draft").hidden = !sel?.value;
+  }
+}
+
+// The assign form's checklist starts as the chosen job's list.
+function resetDraft() {
+  const sel = $('[data-form="task-create"] .category-select');
+  if (!sel) return;
+  const cat = state.categories.find((c) => String(c.id) === sel.value);
+  state.draftSteps = cat ? [...cat.steps] : [];
+  renderDraft("create");
 }
 
 function renderTeam() {
@@ -586,6 +679,11 @@ function fillCategories() {
     filter.hidden = !state.categories.length && !used;
   }
   if ($("#jobs-dialog")?.open) renderJobsDialog();
+  const createSel = $('[data-form="task-create"] .category-select');
+  if (createSel && createSel.dataset.draftFor !== createSel.value) {
+    createSel.dataset.draftFor = createSel.value;
+    resetDraft();
+  }
 }
 
 function renderJobsDialog() {
@@ -595,6 +693,8 @@ function renderJobsDialog() {
     <li data-cat-id="${c.id}">
       <input value="${esc(c.name)}" maxlength="40" aria-label="Job name" data-cat-name>
       <span class="muted small">${counts[c.id] ? `${counts[c.id]} task${counts[c.id] === 1 ? "" : "s"}` : ""}</span>
+      <button type="button" class="btn ghost small" data-action="edit-steps"
+        title="Items every new ${esc(c.name)} task starts with">☑ Checklist${c.steps.length ? ` (${c.steps.length})` : ""}</button>
       <button type="button" class="btn ghost small danger" data-action="delete-category">Delete</button>
     </li>`).join("") || `<li class="muted small">No jobs yet. Add the first one below.</li>`;
 }
@@ -915,9 +1015,59 @@ function openCascade(task) {
   dialog.showModal();
 }
 
-app.addEventListener("change", (e) => {
+app.addEventListener("change", async (e) => {
   if (e.target.matches('#cascade-dialog input[name="member"]')) updateCascadeButton();
+  if (e.target.matches('[data-form="task-create"] .category-select')) {
+    e.target.dataset.draftFor = e.target.value;
+    resetDraft();
+  }
+  if (e.target.matches("[data-step-check]")) {
+    const box = e.target;
+    const taskId = Number(box.closest("[data-id]").dataset.id);
+    const stepId = box.closest("[data-step-id]").dataset.stepId;
+    box.disabled = true;
+    try {
+      const { task } = await api("PATCH", `/api/tasks/${taskId}/steps/${stepId}`, { done: box.checked });
+      Object.assign(state.tasks.find((t) => t.id === taskId), task);
+      renderTasks();
+    } catch (err) {
+      toast(err.message, true);
+      box.checked = !box.checked;
+      box.disabled = false;
+    }
+  }
 });
+
+// Editing a checklist item in the assign form or a job's checklist.
+app.addEventListener("input", (e) => {
+  const input = e.target.closest("[data-draft-idx]");
+  if (!input) return;
+  const list = input.closest("[data-draft]").dataset.draft === "create" ? state.draftSteps : state.templateDraft;
+  list[Number(input.dataset.draftIdx)] = input.value;
+});
+
+function addDraftItem(box) {
+  const input = $(".draft-input", box);
+  const name = input.value.trim();
+  if (!name) { input.focus(); return; }
+  const kind = box.dataset.draft;
+  (kind === "create" ? state.draftSteps : state.templateDraft).push(name);
+  renderDraft(kind);
+  const list = $(".draft-list", box);
+  list.scrollTop = list.scrollHeight;  // show the item just added
+  input.value = "";
+  input.focus();
+}
+
+// Enter in a "new item" box adds the item instead of submitting the whole form.
+app.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && e.target.matches(".draft-input")) {
+    e.preventDefault();
+    addDraftItem(e.target.closest("[data-draft]"));
+  }
+});
+
+const cleanList = (list) => list.map((x) => x.trim()).filter(Boolean);
 
 // Renaming a job saves when the field loses focus or Enter is pressed.
 app.addEventListener("change", async (e) => {
@@ -1048,6 +1198,43 @@ app.addEventListener("click", async (e) => {
       case "cascade":
         if (task) openCascade(task);
         break;
+      case "steps-toggle": {
+        if (!task) return;
+        const opening = !state.openSteps.has(task.id);
+        if (opening) state.openSteps.add(task.id); else state.openSteps.delete(task.id);
+        renderTasks();
+        if (opening && !(task.steps || []).length) $(`#task-list [data-id="${task.id}"] .step-add-row input`)?.focus();
+        break;
+      }
+      case "step-delete": {
+        const stepId = el.closest("[data-step-id]").dataset.stepId;
+        const { task: updated } = await api("DELETE", `/api/tasks/${task.id}/steps/${stepId}`);
+        Object.assign(task, updated);
+        renderTasks();
+        break;
+      }
+      case "draft-add":
+        addDraftItem(el.closest("[data-draft]"));
+        break;
+      case "draft-remove": {
+        const kind = el.closest("[data-draft]").dataset.draft;
+        (kind === "create" ? state.draftSteps : state.templateDraft).splice(Number(el.dataset.idx), 1);
+        renderDraft(kind);
+        break;
+      }
+      case "edit-steps": {
+        const cat = state.categories.find((c) => c.id === Number(el.closest("[data-cat-id]").dataset.catId));
+        if (!cat) break;
+        state.templateCat = cat.id;
+        state.templateDraft = [...cat.steps];
+        const dialog = $("#steps-dialog");
+        $(".steps-title", dialog).textContent = `${cat.name} checklist`;
+        $(".draft-input", dialog).value = "";
+        $(".form-error", dialog)?.remove();
+        renderDraft("template");
+        dialog.showModal();
+        break;
+      }
       case "cascade-all":
         for (const box of $$('#cascade-dialog input[name="member"]:not(:disabled)')) box.checked = true;
         updateCascadeButton();
@@ -1113,7 +1300,11 @@ app.addEventListener("submit", async (e) => {
         break;
       }
       case "task-create": {
-        const { task } = await api("POST", "/api/tasks", taskPayload(fd));
+        const pending = $(".draft-input", form).value.trim();  // typed but not added yet: keep it
+        const steps = cleanList(pending ? [...state.draftSteps, pending] : state.draftSteps);
+        const { task } = await api("POST", "/api/tasks", { ...taskPayload(fd), steps });
+        $(".draft-input", form).value = "";
+        resetDraft();
         form.elements.title.value = "";
         form.elements.description.value = "";
         form.elements.priority.value = "normal";
@@ -1121,6 +1312,26 @@ app.addEventListener("submit", async (e) => {
         toast(`Task assigned to ${task.assignee_id === state.me.id ? "you" : task.assignee_name}`);
         await refresh();
         form.elements.title.focus();
+        break;
+      }
+      case "step-add": {
+        const taskId = Number(form.closest("[data-id]").dataset.id);
+        const { task } = await api("POST", `/api/tasks/${taskId}/steps`, { name: fd.name });
+        Object.assign(state.tasks.find((t) => t.id === taskId), task);
+        renderTasks();
+        $(`#task-list [data-id="${taskId}"] .step-add-row input`)?.focus();
+        break;
+      }
+      case "steps-save": {
+        const pending = $(".draft-input", form).value.trim();
+        const steps = cleanList(pending ? [...state.templateDraft, pending] : state.templateDraft);
+        await api("PATCH", `/api/categories/${state.templateCat}/steps`, { steps });
+        $("#steps-dialog").close();
+        const cat = state.categories.find((c) => c.id === state.templateCat);
+        toast(`${cat ? cat.name : "Job"} checklist saved`);
+        await refresh();
+        renderJobsDialog();
+        resetDraft();
         break;
       }
       case "category-add": {
