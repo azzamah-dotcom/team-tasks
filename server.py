@@ -746,7 +746,22 @@ def api_tasks_list(h, conn):
     # Tasks I gave out plus tasks given to me (a sub-leader has both).
     rows = conn.execute(TASK_SELECT + " WHERE t.leader_id = ? OR t.assignee_id = ? ORDER BY t.due_at",
                         (user["id"], user["id"])).fetchall()
-    return 200, {"tasks": with_children(conn, rows)}
+    tasks = with_children(conn, rows)
+    if can_lead(user):
+        # Also the tasks the leaders below me (at any level) gave to themselves and their teams.
+        # These are view-only: only the two people on a task can change it.
+        rows = conn.execute("""
+            WITH RECURSIVE below(id) AS (
+              SELECT id FROM users WHERE leader_id = ?
+              UNION
+              SELECT u.id FROM users u JOIN below b ON u.leader_id = b.id
+            )""" + TASK_SELECT + """
+            WHERE t.leader_id IN (SELECT id FROM below) AND t.assignee_id != ?
+            ORDER BY t.due_at""", (user["id"], user["id"])).fetchall()
+        for t in with_children(conn, rows):
+            t["team_view"] = True
+            tasks.append(t)
+    return 200, {"tasks": tasks}
 
 
 def api_tasks_create(h, conn):

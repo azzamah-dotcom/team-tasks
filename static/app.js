@@ -431,7 +431,7 @@ const norm = (s) => String(s ?? "").toLocaleLowerCase();
 const searchTerms = () => norm(state.query).split(/\s+/).filter(Boolean);
 
 function matchesSearch(t, terms) {
-  const haystack = norm(`${t.title} ${t.description} ${t.assignee_name} ${t.priority} ${t.category_name || ""}`);
+  const haystack = norm(`${t.title} ${t.description} ${t.assignee_name} ${t.priority} ${t.category_name || ""} ${t.team_view ? t.leader_name : ""}`);
   return terms.every((term) => haystack.includes(term));
 }
 
@@ -494,7 +494,8 @@ function cascadeProgress(t) {
 function stepsBlock(t) {
   const steps = t.steps || [];
   const open = state.openSteps.has(t.id);
-  if (!steps.length && !open) return "";
+  const readOnly = !!t.team_view; // a task in a team below mine: look, don't touch
+  if (!steps.length && (!open || readOnly)) return "";
   const done = steps.filter((x) => x.done).length;
   const pct = steps.length ? Math.round((done * 100) / steps.length) : 0;
   return `
@@ -507,15 +508,16 @@ function stepsBlock(t) {
         ${open ? `
         <ul class="step-list">${steps.map((x) => `
           <li class="step ${x.done ? "done" : ""}" data-step-id="${x.id}">
-            <label class="check"><input type="checkbox" data-step-check ${x.done ? "checked" : ""}><span>${hl(x.name)}</span></label>
+            <label class="check"><input type="checkbox" data-step-check ${x.done ? "checked" : ""} ${readOnly ? "disabled" : ""}><span>${hl(x.name)}</span></label>
             ${x.done && x.done_by_name ? `<span class="muted small step-by">${hl(x.done_by_name)}</span>` : ""}
-            <button type="button" class="step-x" data-action="step-delete" aria-label="Remove ${esc(x.name)}" title="Remove">✕</button>
+            ${readOnly ? "" : `<button type="button" class="step-x" data-action="step-delete" aria-label="Remove ${esc(x.name)}" title="Remove">✕</button>`}
           </li>`).join("")}
         </ul>
+        ${readOnly ? "" : `
         <form data-form="step-add" class="step-add-row">
           <input name="name" required maxlength="80" placeholder="Add an item" aria-label="Add a checklist item">
           <button type="submit" class="btn small">Add</button>
-        </form>` : ""}
+        </form>`}` : ""}
       </div>`;
 }
 
@@ -525,6 +527,7 @@ function taskItem(t) {
   const done = t.status === "done";
   const forSelf = t.assignee_id === state.me.id;
   const mine = t.leader_id === state.me.id;              // I assigned it, so I can edit or delete it
+  const teamView = !!t.team_view;                        // assigned by a leader below me: view only
   const received = forSelf && !mine;                     // someone above me assigned it
   const kids = t.children || [];
   const auto = kids.length > 0;                           // completes by itself from its cascaded copies
@@ -532,12 +535,13 @@ function taskItem(t) {
   const dueText = done
     ? `Done${t.done_at ? ` ${esc(fmtDate(t.done_at))}` : ""} · deadline was ${esc(fmtDate(t.due_at))}`
     : `Due ${esc(fmtDate(t.due_at))} · <strong>${relTime(t.due_at)}</strong>`;
-  const checkTitle = auto ? "Completes automatically when everyone it was cascaded to is done"
+  const checkTitle = teamView ? `Only ${t.leader_name} and ${t.assignee_name} can change this task`
+    : auto ? "Completes automatically when everyone it was cascaded to is done"
     : done ? "Mark as not done" : "Mark as done";
   return `
-  <li class="task ${s}" data-id="${t.id}">
+  <li class="task ${s} ${teamView ? "team-view" : ""}" data-id="${t.id}">
     <button type="button" class="check-btn ${done ? "checked" : ""} ${auto ? "auto" : ""}" data-action="toggle"
-      aria-label="${checkTitle}" title="${checkTitle}" ${auto ? "disabled" : ""}>
+      aria-label="${esc(checkTitle)}" title="${esc(checkTitle)}" ${auto || teamView ? "disabled" : ""}>
       <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M5 10.5l3.2 3.2L15 7"/></svg>
     </button>
     <div class="task-body">
@@ -549,6 +553,8 @@ function taskItem(t) {
       <div class="task-meta">
         ${received && leader ? `<span class="from">From ${hl(t.leader_name)}</span>` : ""}
         ${leader && mine ? `<span class="person">${forSelf ? "Me" : hl(t.assignee_name)}</span>` : ""}
+        ${teamView ? `<span class="person">${hl(t.assignee_name)}</span>
+        <span class="from">${t.assignee_id === t.leader_id ? "Own task" : `From ${hl(t.leader_name)}`}${t.parent_id ? " · cascaded" : ""}</span>` : ""}
         <span class="due">${dueText}</span>
         ${t.updated_by && t.updated_by !== state.me.id && t.updated_by_name ? `
         <span class="edited" title="Last edited ${esc(fmtDate(t.updated_at))}">✎ Edited by ${hl(t.updated_by_name)} · ${ago(t.updated_at)}</span>` : ""}
@@ -557,8 +563,9 @@ function taskItem(t) {
       ${stepsBlock(t)}
     </div>
     <div class="task-actions">
-      ${!(t.steps || []).length && !state.openSteps.has(t.id) ? `<button type="button" class="btn ghost small" data-action="steps-toggle">☑ Checklist</button>` : ""}
+      ${!teamView && !(t.steps || []).length && !state.openSteps.has(t.id) ? `<button type="button" class="btn ghost small" data-action="steps-toggle">☑ Checklist</button>` : ""}
       ${canCascade ? `<button type="button" class="btn small cascade-btn" data-action="cascade">⤵ ${auto ? "Cascade more" : "Cascade"}</button>` : ""}
+      ${teamView ? `<span class="muted small view-only">View only</span>` : ""}
       ${mine || forSelf ? `<button type="button" class="btn ghost small" data-action="edit">Edit</button>` : ""}
       ${mine ? `<button type="button" class="btn ghost small danger" data-action="delete">Delete</button>` : ""}
     </div>
@@ -643,6 +650,21 @@ function renderTeam() {
   if (!state.members.length) $("#add-member").open = true;
 }
 
+// People in the teams below mine who have tasks, grouped under the leader who assigned them.
+function teamOptions() {
+  const known = new Set([state.me.id, ...state.members.map((m) => m.id)]);
+  const groups = new Map();
+  for (const t of state.tasks) {
+    if (!t.team_view || known.has(t.assignee_id)) continue;
+    if (!groups.has(t.leader_id)) groups.set(t.leader_id, { name: t.leader_name, people: new Map() });
+    groups.get(t.leader_id).people.set(t.assignee_id, t.assignee_name);
+  }
+  const byName = (a, b) => a.localeCompare(b);
+  return [...groups.values()].sort((a, b) => byName(a.name, b.name)).map((g) =>
+    `<optgroup label="${esc(g.name)}'s team">${[...g.people].sort((a, b) => byName(a[1], b[1]))
+      .map(([id, name]) => `<option value="${id}">${esc(name)}</option>`).join("")}</optgroup>`).join("");
+}
+
 function fillAssignees() {
   const options = [`<option value="${state.me.id}">Me (${esc(state.me.name)})</option>`]
     .concat(state.members.map((m) => `<option value="${m.id}">${esc(m.name)}</option>`)).join("");
@@ -655,7 +677,7 @@ function fillAssignees() {
   const filter = $("#member-filter");
   filter.innerHTML = `<option value="all">Everyone</option>` +
     `<option value="${state.me.id}">Me</option>` +
-    state.members.map((m) => `<option value="${m.id}">${esc(m.name)}</option>`).join("");
+    state.members.map((m) => `<option value="${m.id}">${esc(m.name)}</option>`).join("") + teamOptions();
   if (![...filter.options].some((o) => o.value === state.memberFilter)) state.memberFilter = "all";
   filter.value = state.memberFilter;
 }
@@ -719,6 +741,7 @@ function checkReminders() {
   let seen = {};
   try { seen = JSON.parse(localStorage.getItem("tt_notified") || "{}"); } catch { /* storage unavailable */ }
   for (const t of state.tasks) {
+    if (t.team_view) continue; // desktop alerts only for tasks I gave or was given
     const s = taskState(t);
     if (s !== "soon" && s !== "overdue") continue;
     const key = `${state.me.id}:${t.id}:${s}:${t.due_at}`;

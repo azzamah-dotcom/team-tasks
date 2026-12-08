@@ -575,3 +575,7 @@ button, a, summary, label, input, select, textarea { touch-action: manipulation;
   .job-edit li input { grid-column: 1 / -1; }
   .job-edit li .muted { justify-self: start; }
 }
+
+/* Tasks in the teams below mine: shown for information, not editable. */
+.task.team-view .check-btn { opacity: .55; cursor: default; }
+.view-only { white-space: nowrap; }
