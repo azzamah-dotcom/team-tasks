@@ -1984,11 +1984,16 @@ def api_stock_import(h, conn):
             levels[ref][loc_id] += r["qty"]  # the same item twice for one location: add them up
             parts.setdefault((ref, loc_id), []).append(r["qty"])
 
+    current = {}
+    for row in conn.execute("SELECT s.item_id, s.location_id, s.qty FROM stock_levels s "
+                            "JOIN stock_items i ON i.id = s.item_id WHERE i.owner_id = ?", (owner["id"],)):
+        current[(row["item_id"], row["location_id"])] = row["qty"]
+    if data.get("reset"):  # start from zero: any quantity the file doesn't give, in any location, becomes 0
+        for (item_id, loc_id), n in current.items():
+            if n > 0:
+                levels.setdefault(item_id, {}).setdefault(loc_id, 0)
+
     if data.get("dry_run"):  # the difference this upload would make; nothing is saved
-        current = {}
-        for row in conn.execute("SELECT s.item_id, s.location_id, s.qty FROM stock_levels s "
-                                "JOIN stock_items i ON i.id = s.item_id WHERE i.owner_id = ?", (owner["id"],)):
-            current[(row["item_id"], row["location_id"])] = row["qty"]
         added, changed, unchanged = [], [], 0
         for ref, qty in levels.items():
             if ref in new_items:
@@ -2001,7 +2006,7 @@ def api_stock_import(h, conn):
                     unchanged += 1
                     continue
                 entry = {**info[ref], "location_id": loc_id, "old": old, "new": n}
-                if len(parts[(ref, loc_id)]) > 1:
+                if len(parts.get((ref, loc_id), ())) > 1:
                     entry["repeats"] = parts[(ref, loc_id)]
                 changed.append(entry)
         # Stock in the chosen locations that the file doesn't mention (it stays as it is).
