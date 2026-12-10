@@ -1962,27 +1962,64 @@ def api_stock_import(h, conn):
         raise ApiError(400, "Choose at least one sheet to upload.")
 
     key = item_keys([s for s, _ in plan])
-    items = {}
+    items, info = {}, {}
     for it in conn.execute("SELECT id, name, code FROM stock_items WHERE owner_id = ? ORDER BY id", (owner["id"],)):
+        info[it["id"]] = {"name": it["name"], "code": it["code"]}
         items.setdefault(key(it["code"], it["name"]), it["id"])
         if not it["code"]:
             items.setdefault(("n", name_key(it["name"])), it["id"])
-    levels, created, photos = {}, 0, {}
+    # ref is an item id, or ("new", n) for an item the file adds. Nothing is written in this loop.
+    levels, parts, new_items, photos = {}, {}, {}, {}
     for sheet, loc_id in plan:
         for r in sheet["rows"]:
             k = key(r["code"], r["name"])
-            item_id = items.get(k) or (None if r["code"] else items.get(("n", name_key(r["name"]))))
-            if not item_id:
-                item_id = conn.execute(
-                    "INSERT INTO stock_items (owner_id, name, code, category, created_at, updated_by, updated_at) "
-                    "VALUES (?, ?, ?, 'giveaway', ?, ?, ?)",
-                    (owner["id"], r["name"], r["code"], now_iso(), owner["id"], now_iso())).lastrowid
-                created += 1
-            items[k] = item_id
+            ref = items.get(k) or (None if r["code"] else items.get(("n", name_key(r["name"]))))
+            if not ref:
+                ref = ("new", len(new_items))
+                new_items[ref] = {"name": r["name"], "code": r["code"]}
+            items[k] = ref
             if "photo" in r:
-                photos.setdefault(item_id, r["photo"])  # the first picture found for an item wins
-            levels.setdefault(item_id, {}).setdefault(loc_id, 0)
-            levels[item_id][loc_id] += r["qty"]  # the same item twice in one sheet: add them up
+                photos.setdefault(ref, r["photo"])  # the first picture found for an item wins
+            levels.setdefault(ref, {}).setdefault(loc_id, 0)
+            levels[ref][loc_id] += r["qty"]  # the same item twice for one location: add them up
+            parts.setdefault((ref, loc_id), []).append(r["qty"])
+
+    if data.get("dry_run"):  # the difference this upload would make; nothing is saved
+        current = {}
+        for row in conn.execute("SELECT s.item_id, s.location_id, s.qty FROM stock_levels s "
+                                "JOIN stock_items i ON i.id = s.item_id WHERE i.owner_id = ?", (owner["id"],)):
+            current[(row["item_id"], row["location_id"])] = row["qty"]
+        added, changed, unchanged = [], [], 0
+        for ref, qty in levels.items():
+            if ref in new_items:
+                added.append({**new_items[ref], "qty": {str(l): n for l, n in qty.items()},
+                              "repeats": {str(l): parts[(ref, l)] for l in qty if len(parts[(ref, l)]) > 1}})
+                continue
+            for loc_id, n in qty.items():
+                old = current.get((ref, loc_id), 0)
+                if old == n:
+                    unchanged += 1
+                    continue
+                entry = {**info[ref], "location_id": loc_id, "old": old, "new": n}
+                if len(parts[(ref, loc_id)]) > 1:
+                    entry["repeats"] = parts[(ref, loc_id)]
+                changed.append(entry)
+        # Stock in the chosen locations that the file doesn't mention (it stays as it is).
+        target = {loc_id for _, loc_id in plan}
+        missing = [{**info[item_id], "location_id": loc_id, "qty": n}
+                   for (item_id, loc_id), n in current.items()
+                   if n > 0 and loc_id in target and loc_id not in levels.get(item_id, {})]
+        return 200, {"new": added, "changed": changed, "unchanged": unchanged, "missing": missing}
+
+    created = len(new_items)
+    for ref, item in new_items.items():
+        item_id = conn.execute(
+            "INSERT INTO stock_items (owner_id, name, code, category, created_at, updated_by, updated_at) "
+            "VALUES (?, ?, ?, 'giveaway', ?, ?, ?)",
+            (owner["id"], item["name"], item["code"], now_iso(), owner["id"], now_iso())).lastrowid
+        levels[item_id] = levels.pop(ref)
+        if ref in photos:
+            photos[item_id] = photos.pop(ref)
     before = conn.execute("SELECT COUNT(*) FROM stock_history").fetchone()[0]
     for item_id, qty in levels.items():
         save_levels(conn, owner, item_id, loc_ids, {str(l): n for l, n in qty.items()})
