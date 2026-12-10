@@ -530,6 +530,17 @@ button, a, summary, label, input, select, textarea { touch-action: manipulation;
 .upload-sheet { border: 1px solid var(--border); border-radius: 12px; padding: 12px; display: grid; gap: 8px; }
 .upload-sheet-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 12px; }
 .upload-sample { margin: 0; overflow-wrap: anywhere; }
+.upload-review { display: grid; gap: 10px; max-height: 60vh; overflow: auto; }
+.upload-review h3 { margin: 6px 0 0; font-size: 1rem; }
+.upload-summary { margin: 0; }
+.upload-review .good { color: var(--ok); font-weight: 600; }
+.upload-table { border: 1px solid var(--border); border-radius: 12px; overflow: auto; }
+.upload-table table { width: 100%; border-collapse: collapse; font-size: .9rem; }
+.upload-table th, .upload-table td { padding: 6px 10px; text-align: start; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; }
+.upload-table tr:last-child td { border-bottom: 0; }
+.upload-table .num { text-align: end; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.upload-review details summary { cursor: pointer; }
+.upload-review details .upload-table { margin-top: 8px; }
 .low-filter { white-space: nowrap; }
 .low-filter.active { background: var(--zain-magenta); border-color: var(--zain-magenta); color: #fff; }
 .loc-move { display: grid; gap: 8px; margin-top: 8px; padding: 10px; border: 1px dashed var(--bad); border-radius: 10px; }

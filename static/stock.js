@@ -32,7 +32,7 @@ const lowAt = (item) => (item.min_qty > 0 ? `${nf(item.min_qty)} or less` : `und
 const isLow = (item, list) => seesAll(list) && (item.min_qty > 0
   ? totalQty(item, list) <= item.min_qty : totalQty(item, list) < LOW_DEFAULT);
 const nf = (n) => Number(n).toLocaleString();
-const plural = (n, word) => `${nf(n)} ${word}${n === 1 ? "" : "s"}`;
+const plural = (n, word) => `${nf(n)} ${n === 1 ? word : word.endsWith("y") ? word.slice(0, -1) + "ies" : word + "s"}`;
 
 function photoUrl(list, item) {
   const base = stock.shared ? `/api/stock/shared/${stock.shared}/items/${item.id}/photo`
@@ -134,15 +134,16 @@ function stockMarkup(readOnly) {
       <h2>Upload stock from Excel</h2>
       <p class="muted small upload-intro"></p>
       <ul class="upload-sheets"></ul>
+      <div class="upload-review" hidden></div>
       <label class="check upload-replace" hidden><input type="checkbox" name="replace_photos">
         Also replace photos that items already have <span class="muted small">(otherwise pictures only fill items without one)</span></label>
-      <p class="muted small">Items are matched by their code, so uploading an updated file later changes the
-        quantities instead of adding the items again. If the same item is in more than one sheet going to the same
-        location, the quantities are added together. Each total replaces what that location had, and every change is
-        kept in the item's history. Items not in the file aren't touched.</p>
+      <p class="muted small upload-help">Items are matched by their code. The number in the file replaces what that
+        location has now (it is never added on top), and every change is kept in the item's history. Items not in
+        the file aren't touched. Next you'll see exactly what changes before anything is saved.</p>
       <div class="dialog-actions">
         <button type="button" class="btn ghost" data-action="close-dialog">Cancel</button>
-        <button type="submit" class="btn primary">Upload</button>
+        <button type="button" class="btn upload-back" data-action="stock-upload-back" hidden>Back</button>
+        <button type="submit" class="btn primary">Check the difference</button>
       </div>
     </form>
   </dialog>
@@ -519,15 +520,16 @@ async function startUpload(file) {
   const list = curList();
   const form = $("#upload-dialog form");
   $(".form-error", form)?.remove();
-  // Every sheet goes into HQ Store unless changed here; sheets that share an item add up.
+  // A sheet named like a location goes there; the rest go into HQ Store unless changed here.
   // Uploads only fill existing locations; new ones are added in "Locations & people".
   if (!list.locations.length) throw new Error("Add a location in “Locations & people” first.");
   const hq = list.locations.find((l) => norm(l.name).replace(/\s+/g, " ").trim() === "hq store") || list.locations[0];
   $(".upload-intro", form).textContent =
-    `${file.name}: everything goes into ${hq.name} unless you change it below. Nothing is saved until you click Upload.`;
+    `${file.name}: choose where each sheet goes. Nothing is saved until you confirm the difference.`;
   $(".upload-sheets", form).innerHTML = sheets.map((s) => {
+    const pick = list.locations.some((l) => l.id === s.suggested_location_id) ? s.suggested_location_id : hq.id;
     const options = list.locations.map((l) =>
-      `<option value="${l.id}" ${hq.id === l.id ? "selected" : ""}>${esc(l.name)}</option>`).join("");
+      `<option value="${l.id}" ${pick === l.id ? "selected" : ""}>${esc(l.name)}</option>`).join("");
     const sample = s.sample.map((r) => `${esc(r.name)}${r.code ? ` <span class="muted">(${esc(r.code)})</span>` : ""}: ${nf(r.qty)}`).join(" · ");
     return `
     <li class="upload-sheet">
@@ -550,25 +552,83 @@ async function startUpload(file) {
   const replace = $(".upload-replace", form);
   replace.hidden = !photos;
   replace.querySelector("input").checked = false;
+  showUploadStep(form, null);
   $("#upload-dialog").showModal();
 }
 
-async function finishUpload(form) {
-  const up = stock.upload;
+// The upload dialog has two steps: choose where the sheets go, then review the difference.
+function showUploadStep(form, review) {
+  stock.upload.review = review;
+  $(".upload-sheets", form).hidden = Boolean(review);
+  $(".upload-help", form).hidden = Boolean(review);
+  $(".upload-back", form).hidden = !review;
+  $(".upload-review", form).hidden = !review;
+  $(".upload-review", form).innerHTML = review ? renderUploadReview(review) : "";
+  $("[type=submit]", form).textContent = review ? "Confirm upload" : "Check the difference";
+  if (review) $(".upload-intro", form).textContent = `${stock.upload.filename}: this is what the upload changes. Nothing is saved yet.`;
+}
+
+function uploadChoices(form) {
   const choices = [];
   for (const sel of $$("select[data-sheet]", form)) {
-    const sheet = up.sheets.find((s) => s.index === Number(sel.dataset.sheet));
-    if (sel.value === "skip") continue;
-    choices.push({ index: sheet.index, location_id: Number(sel.value) });
+    if (sel.value !== "skip") choices.push({ index: Number(sel.dataset.sheet), location_id: Number(sel.value) });
   }
   if (!choices.length) throw new Error("Choose at least one sheet to upload.");
-  const r = await api("POST", "/api/stock/import", { file: up.file, filename: up.filename, sheets: choices,
-    replace_photos: form.elements.replace_photos.checked });
+  return choices;
+}
+
+function renderUploadReview(r) {
+  const locName = (id) => esc(curList().locations.find((l) => l.id === Number(id))?.name || "");
+  const label = (it) => `${esc(it.name)}${it.code ? ` <span class="muted">(${esc(it.code)})</span>` : ""}`;
+  const repeats = (list) => list ? ` <span class="bad" title="This item is in the file more than once for this location">(${list.map(nf).join(" + ")} in the file)</span>` : "";
+  const delta = (d) => `<span class="${d > 0 ? "good" : "bad"}">${d > 0 ? "+" : "−"}${nf(Math.abs(d))}</span>`;
+  const net = r.changed.reduce((n, c) => n + c.new - c.old, 0);
+  const newPieces = r.new.reduce((n, it) => n + Object.values(it.qty).reduce((a, b) => a + b, 0), 0);
+  const changed = [...r.changed].sort((a, b) => Math.abs(b.new - b.old) - Math.abs(a.new - a.old));
+  let html = `<p class="upload-summary"><strong>${plural(r.new.length, "new item")}</strong> · <strong>${plural(r.changed.length, "quantity")} changed</strong> · ${nf(r.unchanged)} the same</p>`;
+  if (!r.new.length && !r.changed.length) html += `<p class="muted">The file matches the stock list. There is nothing to change.</p>`;
+  if (r.changed.length) {
+    html += `<h3>Changed quantities <span class="muted small">net ${net ? delta(net) : "0"}</span></h3>
+    <div class="upload-table"><table>
+      <thead><tr><th>Item</th><th>Location</th><th class="num">Was</th><th class="num">Now</th><th class="num">Difference</th></tr></thead>
+      <tbody>${changed.map((c) => `<tr><td>${label(c)}${repeats(c.repeats)}</td><td>${locName(c.location_id)}</td>
+        <td class="num">${nf(c.old)}</td><td class="num">${nf(c.new)}</td><td class="num">${delta(c.new - c.old)}</td></tr>`).join("")}</tbody>
+    </table></div>`;
+  }
+  if (r.new.length) {
+    html += `<h3>New items <span class="muted small">${nf(newPieces)} pieces</span></h3>
+    <div class="upload-table"><table>
+      <thead><tr><th>Item</th><th>Location</th><th class="num">Quantity</th></tr></thead>
+      <tbody>${r.new.map((it) => Object.entries(it.qty).map(([loc, n]) => `<tr><td>${label(it)}${repeats(it.repeats[loc])}</td>
+        <td>${locName(loc)}</td><td class="num">${nf(n)}</td></tr>`).join("")).join("")}</tbody>
+    </table></div>`;
+  }
+  if (r.missing.length) {
+    html += `<details><summary>${plural(r.missing.length, "quantity")} in these locations not in the file (kept as they are)</summary>
+    <div class="upload-table"><table>
+      <thead><tr><th>Item</th><th>Location</th><th class="num">Quantity</th></tr></thead>
+      <tbody>${r.missing.map((m) => `<tr><td>${label(m)}</td><td>${locName(m.location_id)}</td><td class="num">${nf(m.qty)}</td></tr>`).join("")}</tbody>
+    </table></div></details>`;
+  }
+  return html;
+}
+
+// Returns true once the upload is saved; false when it only moved on to the review step.
+async function finishUpload(form) {
+  const up = stock.upload;
+  const body = { file: up.file, filename: up.filename, sheets: uploadChoices(form),
+    replace_photos: form.elements.replace_photos.checked };
+  if (!up.review) {
+    showUploadStep(form, await api("POST", "/api/stock/import", { ...body, dry_run: true }));
+    return false;
+  }
+  const r = await api("POST", "/api/stock/import", body);
   stock.upload = null;
   $("#upload-dialog").close();
-  const parts = [`${plural(r.created, "new item")}`, `${plural(r.updated, "item")} updated`];
+  const parts = [`${plural(r.created, "new item")}`, `${plural(r.quantities_changed, "quantity")} changed`];
   if (r.photos_added) parts.push(plural(r.photos_added, "photo") + " added");
   toast(`Uploaded: ${parts.join(", ")}`);
+  return true;
 }
 
 // ---------- CSV export ----------
@@ -702,6 +762,7 @@ app.addEventListener("click", async (e) => {
         break;
       }
       case "stock-csv": downloadCsv(); break;
+      case "stock-upload-back": showUploadStep($("#upload-dialog form"), null); break;
     }
   } catch (err) {
     if (err.status === 401 && !stock.shared) { state.me = null; renderAuth(); }
@@ -757,7 +818,7 @@ app.addEventListener("submit", async (e) => {
       $("#item-dialog").close();
       toast(id ? "Item updated" : `${payload.name.trim()} added`);
     } else if (form.dataset.form === "stock-upload") {
-      await finishUpload(form);
+      if (!await finishUpload(form)) return;
     } else if (form.dataset.form === "stock-locations") {
       await saveLocations(form);
       $("#locations-dialog").close();
