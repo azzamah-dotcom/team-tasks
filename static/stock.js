@@ -135,6 +135,8 @@ function stockMarkup(readOnly) {
       <p class="muted small upload-intro"></p>
       <ul class="upload-sheets"></ul>
       <div class="upload-review" hidden></div>
+      <label class="check upload-reset"><input type="checkbox" name="reset">
+        <span>Delete all current quantities and take the stock from this file <span class="muted small">(anything not in the file, in any location, becomes 0; items and their photos stay)</span></span></label>
       <label class="check upload-replace" hidden><input type="checkbox" name="replace_photos">
         Also replace photos that items already have <span class="muted small">(otherwise pictures only fill items without one)</span></label>
       <p class="muted small upload-help">Items are matched by their code. The number in the file replaces what that
@@ -552,6 +554,7 @@ async function startUpload(file) {
   const replace = $(".upload-replace", form);
   replace.hidden = !photos;
   replace.querySelector("input").checked = false;
+  form.elements.reset.checked = false;
   showUploadStep(form, null);
   $("#upload-dialog").showModal();
 }
@@ -561,6 +564,9 @@ function showUploadStep(form, review) {
   stock.upload.review = review;
   $(".upload-sheets", form).hidden = Boolean(review);
   $(".upload-help", form).hidden = Boolean(review);
+  $(".upload-reset", form).hidden = Boolean(review);
+  if (review) $(".upload-replace", form).hidden = true;
+  else $(".upload-replace", form).hidden = !stock.upload.sheets.some((s) => s.photos);
   $(".upload-back", form).hidden = !review;
   $(".upload-review", form).hidden = !review;
   $(".upload-review", form).innerHTML = review ? renderUploadReview(review) : "";
@@ -585,7 +591,8 @@ function renderUploadReview(r) {
   const net = r.changed.reduce((n, c) => n + c.new - c.old, 0);
   const newPieces = r.new.reduce((n, it) => n + Object.values(it.qty).reduce((a, b) => a + b, 0), 0);
   const changed = [...r.changed].sort((a, b) => Math.abs(b.new - b.old) - Math.abs(a.new - a.old));
-  let html = `<p class="upload-summary"><strong>${plural(r.new.length, "new item")}</strong> · <strong>${plural(r.changed.length, "quantity")} changed</strong> · ${nf(r.unchanged)} the same</p>`;
+  let html = stock.upload.reset ? `<p class="bad">All current quantities are deleted first. Anything not in the file goes to 0.</p>` : "";
+  html += `<p class="upload-summary"><strong>${plural(r.new.length, "new item")}</strong> · <strong>${plural(r.changed.length, "quantity")} changed</strong> · ${nf(r.unchanged)} the same</p>`;
   if (!r.new.length && !r.changed.length) html += `<p class="muted">The file matches the stock list. There is nothing to change.</p>`;
   if (r.changed.length) {
     html += `<h3>Changed quantities <span class="muted small">net ${net ? delta(net) : "0"}</span></h3>
@@ -617,7 +624,8 @@ function renderUploadReview(r) {
 async function finishUpload(form) {
   const up = stock.upload;
   const body = { file: up.file, filename: up.filename, sheets: uploadChoices(form),
-    replace_photos: form.elements.replace_photos.checked };
+    replace_photos: form.elements.replace_photos.checked, reset: form.elements.reset.checked };
+  up.reset = body.reset;
   if (!up.review) {
     showUploadStep(form, await api("POST", "/api/stock/import", { ...body, dry_run: true }));
     return false;
